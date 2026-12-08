@@ -21,6 +21,7 @@ from custom_components import tuya_smart_lock as integration  # noqa: E402
 from custom_components.tuya_smart_lock import lock as lock_module  # noqa: E402
 from custom_components.tuya_smart_lock import event as event_module  # noqa: E402
 from custom_components.tuya_smart_lock import config_flow  # noqa: E402
+from custom_components.tuya_smart_lock import sensor as sensor_module  # noqa: E402
 from custom_components.tuya_smart_lock import tuya_pulsar  # noqa: E402
 from custom_components.tuya_smart_lock.tuya_api import (  # noqa: E402
     TuyaCloudApi,
@@ -218,6 +219,31 @@ class LockEntityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["errors"], {"fingerprint_users": "invalid_users"})
         result = await flow.async_step_init({"password_users": "2 = Alex"})
         self.assertEqual(result["data"], {"fingerprint_users": "", "password_users": "2 = Alex"})
+
+    async def test_rejected_finger_fires_the_alarm_every_time(self):
+        alarm = await self._event_entity("lock_alarm")
+        fired = []
+        self.coordinator.async_add_report_listener("alarm_lock", fired.append)
+        await self._push(self._report("alarm_lock", "wrong_finger", -4000))
+        self.assertEqual(alarm.state_attributes["event_type"], "wrong_finger")
+        await self._push(self._report("alarm_lock", "something_new"))
+        self.assertEqual(alarm.state_attributes["event_type"], "other")
+        self.assertEqual(len(fired), 2)
+
+    async def test_last_unlock_names_the_user_and_method(self):
+        self.options["fingerprint_users"] = "10 = Sam"
+        entry = types.SimpleNamespace(options=self.options)
+        sensor = sensor_module.TuyaSmartLockLastUnlock(self.coordinator, "device", "Door", entry)
+        sensor.async_write_ha_state = lambda: None
+        sensor.hass = self.hass
+        sensor.async_get_last_sensor_data = AsyncMock(return_value=None)
+        await sensor.async_added_to_hass()
+        await self._push(self._report("unlock_fingerprint", 10, -3000))
+        self.assertRegex(sensor.native_value, r"^Sam \(fingerprint 10\) \d\d:\d\d:\d\d$")
+        await self._push(self._report("unlock_password", 2, -2000))
+        self.assertRegex(sensor.native_value, r"^unknown \(password 2\) ")
+        await self._push(self._report("unlock_temporary", 0))
+        self.assertRegex(sensor.native_value, r"^temporary password \d")
 
     async def test_every_doorbell_press_fires_again(self):
         fired = []

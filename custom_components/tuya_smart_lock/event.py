@@ -30,7 +30,8 @@ class LockEventDescription(EventEntityDescription):
     """An event entity fed by one datapoint code."""
 
     code: str
-    event_type: str
+    # None when the reported value itself names the event (the alarm datapoint).
+    event_type: str | None = None
     # Attribute that carries the reported value; None for plain true/false codes,
     # which only fire when true.
     value_attribute: str | None = None
@@ -38,7 +39,26 @@ class LockEventDescription(EventEntityDescription):
     users_option: str | None = None
 
 
+ALARM_TYPES = [
+    "wrong_finger",
+    "wrong_password",
+    "wrong_card",
+    "wrong_face",
+    "tongue_bad",
+    "tongue_not_out",
+    "unclosed_time",
+    "key_in",
+    "too_hot",
+    "low_battery",
+]
+OTHER_ALARM = "other"
+
 DESCRIPTIONS: tuple[LockEventDescription, ...] = (
+    LockEventDescription(
+        key="lock_alarm",
+        name="Lock Alarm",
+        code="alarm_lock",
+    ),
     LockEventDescription(
         key="fingerprint_unlock",
         name="Fingerprint Unlock",
@@ -121,7 +141,9 @@ class TuyaSmartLockEvent(EventEntity):
         self._coordinator = coordinator
         self._device_id = device_id
         self._device_name = device_name
-        self._attr_event_types = [description.event_type]
+        self._attr_event_types = (
+            [description.event_type] if description.event_type else [*ALARM_TYPES, OTHER_ALARM]
+        )
         self._attr_unique_id = f"tuya_smart_lock_{device_id}_{description.key}"
 
     @property
@@ -144,7 +166,12 @@ class TuyaSmartLockEvent(EventEntity):
     @callback
     def _handle_report(self, value) -> None:
         description = self.entity_description
-        if description.value_attribute is None:
+        if description.event_type is None:
+            if value in ALARM_TYPES:
+                self._trigger_event(value)
+            else:
+                self._trigger_event(OTHER_ALARM, {"reported_value": value})
+        elif description.value_attribute is None:
             if value is not True:
                 return
             self._trigger_event(description.event_type)
