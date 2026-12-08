@@ -1,13 +1,62 @@
-"""Fingerprint unlock events, delivered by the Tuya Message Service."""
+"""Things the lock reports as they happen, delivered by the Tuya Message Service.
 
-from homeassistant.components.event import EventEntity
+These datapoints are momentary: the lock reports them when something happens
+and never reports them back to rest, so as sensors they would stick.
+"""
+
+from dataclasses import dataclass
+
+from homeassistant.components.event import (
+    EventDeviceClass,
+    EventEntity,
+    EventEntityDescription,
+)
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .const import CONF_DEVICE_ID, CONF_DEVICE_NAME, DOMAIN
 
-EVENT_FINGERPRINT = "fingerprint"
+
+@dataclass(frozen=True, kw_only=True)
+class LockEventDescription(EventEntityDescription):
+    """An event entity fed by one datapoint code."""
+
+    code: str
+    event_type: str
+    # Attribute that carries the reported value; None for plain true/false codes,
+    # which only fire when true.
+    value_attribute: str | None = None
+
+
+DESCRIPTIONS: tuple[LockEventDescription, ...] = (
+    LockEventDescription(
+        key="fingerprint_unlock",
+        name="Fingerprint Unlock",
+        code="unlock_fingerprint",
+        event_type="fingerprint",
+        value_attribute="finger_id",
+    ),
+    LockEventDescription(
+        key="doorbell_press",
+        name="Doorbell",
+        code="doorbell",
+        event_type="ring",
+        device_class=EventDeviceClass.DOORBELL,
+    ),
+    LockEventDescription(
+        key="opened_inside",
+        name="Opened From Inside",
+        code="open_inside",
+        event_type="opened",
+    ),
+    LockEventDescription(
+        key="hijack_alarm",
+        name="Hijack Alarm",
+        code="hijack",
+        event_type="alarm",
+    ),
+)
 
 
 async def async_setup_entry(
@@ -15,34 +64,36 @@ async def async_setup_entry(
     entry: ConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
-    """Set up the unlock event entity."""
+    """Set up the event entities."""
     data = hass.data[DOMAIN][entry.entry_id]
     entry_data = data["entry_data"]
     async_add_entities(
-        [
-            TuyaSmartLockUnlockEvent(
-                data["coordinator"], entry_data[CONF_DEVICE_ID], entry_data[CONF_DEVICE_NAME]
-            )
-        ]
+        TuyaSmartLockEvent(
+            data["coordinator"],
+            entry_data[CONF_DEVICE_ID],
+            entry_data[CONF_DEVICE_NAME],
+            description,
+        )
+        for description in DESCRIPTIONS
     )
 
 
-class TuyaSmartLockUnlockEvent(EventEntity):
-    """Fires on every fingerprint unlock, whatever the lock state showed before.
+class TuyaSmartLockEvent(EventEntity):
+    """Fires on every fresh report of its datapoint.
 
     Only push messages feed this, so it is silent while the Message Service or
     the internet connection is down.
     """
 
     _attr_has_entity_name = True
-    _attr_name = "Fingerprint Unlock"
-    _attr_event_types = [EVENT_FINGERPRINT]
 
-    def __init__(self, coordinator, device_id: str, device_name: str) -> None:
+    def __init__(self, coordinator, device_id: str, device_name: str, description) -> None:
+        self.entity_description = description
         self._coordinator = coordinator
         self._device_id = device_id
         self._device_name = device_name
-        self._attr_unique_id = f"tuya_smart_lock_{device_id}_fingerprint_unlock"
+        self._attr_event_types = [description.event_type]
+        self._attr_unique_id = f"tuya_smart_lock_{device_id}_{description.key}"
 
     @property
     def device_info(self):
@@ -55,9 +106,19 @@ class TuyaSmartLockUnlockEvent(EventEntity):
 
     async def async_added_to_hass(self) -> None:
         await super().async_added_to_hass()
-        self.async_on_remove(self._coordinator.async_add_fingerprint_listener(self._handle_unlock))
+        self.async_on_remove(
+            self._coordinator.async_add_report_listener(
+                self.entity_description.code, self._handle_report
+            )
+        )
 
     @callback
-    def _handle_unlock(self, finger_id) -> None:
-        self._trigger_event(EVENT_FINGERPRINT, {"finger_id": finger_id})
+    def _handle_report(self, value) -> None:
+        description = self.entity_description
+        if description.value_attribute is None:
+            if value is not True:
+                return
+            self._trigger_event(description.event_type)
+        else:
+            self._trigger_event(description.event_type, {description.value_attribute: value})
         self.async_write_ha_state()

@@ -155,23 +155,49 @@ class LockEntityTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_fingerprint_event_fires_once_per_fresh_report(self):
         fired = []
-        self.coordinator.async_add_fingerprint_listener(fired.append)
+        self.coordinator.async_add_report_listener("unlock_fingerprint", fired.append)
         event = self._fingerprint()
         await self._push(event, event)
         self.assertEqual(fired, [1])
 
-    async def test_event_entity_reports_the_finger(self):
-        entity = event_module.TuyaSmartLockUnlockEvent(self.coordinator, "device", "Door")
+    async def _event_entity(self, key):
+        [description] = [d for d in event_module.DESCRIPTIONS if d.key == key]
+        entity = event_module.TuyaSmartLockEvent(self.coordinator, "device", "Door", description)
         entity.async_write_ha_state = lambda: None
         entity.hass = self.hass
         await entity.async_added_to_hass()
+        return entity
+
+    def _report(self, code, value, offset_ms=0):
+        reported_ms = int(time.time() * 1000) + offset_ms
+        item = {"code": code, "time": reported_ms, "value": value}
+        return {"bizData": {"devId": "device", "properties": [item]}}
+
+    async def test_momentary_reports_fire_their_own_event_only(self):
+        entities = {
+            key: await self._event_entity(key)
+            for key in ("doorbell_press", "opened_inside", "hijack_alarm")
+        }
+        await self._push(self._report("doorbell", True), self._report("hijack", False))
+        self.assertEqual(entities["doorbell_press"].state_attributes["event_type"], "ring")
+        self.assertIsNone(entities["opened_inside"].state_attributes["event_type"])
+        self.assertIsNone(entities["hijack_alarm"].state_attributes["event_type"])
+
+    async def test_every_doorbell_press_fires_again(self):
+        fired = []
+        self.coordinator.async_add_report_listener("doorbell", fired.append)
+        await self._push(self._report("doorbell", True, -5000), self._report("doorbell", True))
+        self.assertEqual(len(fired), 2)
+
+    async def test_event_entity_reports_the_finger(self):
+        entity = await self._event_entity("fingerprint_unlock")
         await self._push(self._fingerprint())
         self.assertEqual(entity.state_attributes["event_type"], "fingerprint")
         self.assertEqual(entity.state_attributes["finger_id"], 1)
 
     async def test_old_or_foreign_fingerprint_reports_never_fire(self):
         fired = []
-        self.coordinator.async_add_fingerprint_listener(fired.append)
+        self.coordinator.async_add_report_listener("unlock_fingerprint", fired.append)
         no_device = self._fingerprint()
         del no_device["bizData"]["devId"]
         await self._push(self._fingerprint(age=120), self._fingerprint(device="other"), no_device)

@@ -15,16 +15,16 @@ from .tuya_pulsar import TuyaPulsarClient
 
 _LOGGER = logging.getLogger(__name__)
 
-PLATFORMS = [Platform.LOCK, Platform.SENSOR, Platform.BINARY_SENSOR, Platform.EVENT]
+PLATFORMS = [Platform.LOCK, Platform.SENSOR, Platform.EVENT]
 
 # The coordinator is the only source of lock state. Polling is what notices a
 # lock/unlock done outside HA (keypad, fingerprint, the Tuya app).
 # Push events give the speed; polling is the fallback. Every read counts against
 # the Tuya API quota (the trial allows about 26,000 calls a month).
 STATUS_POLL_INTERVAL_SECONDS = 300
-# A pushed unlock older than this is a redelivery or backlog and must not be
+# A pushed report older than this is a redelivery or backlog and must not be
 # announced: automations may disarm an alarm on it.
-UNLOCK_EVENT_MAX_AGE_SECONDS = 30
+EVENT_MAX_AGE_SECONDS = 30
 # After this many failed reads in a row the last known state is too old to show.
 MAX_FAILED_POLLS = 3
 
@@ -45,8 +45,8 @@ class TuyaSmartLockStatusCoordinator(DataUpdateCoordinator[dict]):
         self._device_id = device_id
         self._cancel_next_poll = None
         self.failed_polls = 0
-        self._fingerprint_listeners: list = []
-        self._last_fingerprint_ms = 0
+        self._report_listeners: dict[str, list] = {}
+        self._last_report_ms: dict[str, int] = {}
 
     async def _async_update_data(self) -> dict:
         try:
@@ -80,33 +80,37 @@ class TuyaSmartLockStatusCoordinator(DataUpdateCoordinator[dict]):
         if device_id is not None and device_id != self._device_id:
             return
         _LOGGER.debug("Pulsar event for %s: %s", self._device_id, event)
-        # Announcing an unlock needs a positive match on this lock.
+        # Announcing something that happened needs a positive match on this lock.
         if device_id == self._device_id:
             for item in data.get("properties") or event.get("status") or []:
-                if item.get("code") == "unlock_fingerprint":
-                    self.hass.loop.call_soon_threadsafe(
-                        self._async_fingerprint_unlock,
-                        item.get("value"),
-                        item.get("time") or item.get("t"),
-                    )
+                self.hass.loop.call_soon_threadsafe(
+                    self._async_dispatch_report,
+                    item.get("code"),
+                    item.get("value"),
+                    item.get("time") or item.get("t"),
+                )
         self.hass.loop.call_soon_threadsafe(self._async_refresh_for_event)
 
     @callback
-    def async_add_fingerprint_listener(self, listener):
-        """Call listener(finger_id) on each fresh fingerprint unlock."""
-        self._fingerprint_listeners.append(listener)
-        return lambda: self._fingerprint_listeners.remove(listener)
+    def async_add_report_listener(self, code: str, listener):
+        """Call listener(value) each time the lock freshly reports this code."""
+        listeners = self._report_listeners.setdefault(code, [])
+        listeners.append(listener)
+        return lambda: listeners.remove(listener)
 
     @callback
-    def _async_fingerprint_unlock(self, finger_id, reported_ms) -> None:
-        if not isinstance(reported_ms, int) or reported_ms <= self._last_fingerprint_ms:
+    def _async_dispatch_report(self, code, value, reported_ms) -> None:
+        listeners = self._report_listeners.get(code)
+        if not listeners:
             return
-        if abs(time.time() - reported_ms / 1000) > UNLOCK_EVENT_MAX_AGE_SECONDS:
-            _LOGGER.debug("Ignoring old fingerprint report for %s", self._device_id)
+        if not isinstance(reported_ms, int) or reported_ms <= self._last_report_ms.get(code, 0):
             return
-        self._last_fingerprint_ms = reported_ms
-        for listener in list(self._fingerprint_listeners):
-            listener(finger_id)
+        if abs(time.time() - reported_ms / 1000) > EVENT_MAX_AGE_SECONDS:
+            _LOGGER.debug("Ignoring old %s report for %s", code, self._device_id)
+            return
+        self._last_report_ms[code] = reported_ms
+        for listener in list(listeners):
+            listener(value)
 
     @callback
     def _async_refresh_for_event(self) -> None:
