@@ -38,6 +38,22 @@ DESCRIPTIONS: tuple[LockEventDescription, ...] = (
         value_attribute="finger_id",
     ),
     LockEventDescription(
+        key="password_unlock",
+        name="Password Unlock",
+        code="unlock_password",
+        event_type="password",
+        value_attribute="password_id",
+    ),
+    # The tested lock reports 0 here whichever temporary password was used, as
+    # far as observed, so the value is not offered as an identifier.
+    LockEventDescription(
+        key="temporary_password_unlock",
+        name="Temporary Password Unlock",
+        code="unlock_temporary",
+        event_type="temporary_password",
+        value_attribute="reported_value",
+    ),
+    LockEventDescription(
         key="doorbell_press",
         name="Doorbell",
         code="doorbell",

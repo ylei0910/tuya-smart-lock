@@ -183,6 +183,15 @@ class LockEntityTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(entities["opened_inside"].state_attributes["event_type"])
         self.assertIsNone(entities["hijack_alarm"].state_attributes["event_type"])
 
+    async def test_password_and_temporary_unlocks_are_separate_events(self):
+        password = await self._event_entity("password_unlock")
+        temporary = await self._event_entity("temporary_password_unlock")
+        await self._push(self._report("unlock_temporary", 0))
+        self.assertIsNone(password.state_attributes["event_type"])
+        self.assertEqual(temporary.state_attributes["event_type"], "temporary_password")
+        await self._push(self._report("unlock_password", 2))
+        self.assertEqual(password.state_attributes["password_id"], 2)
+
     async def test_every_doorbell_press_fires_again(self):
         fired = []
         self.coordinator.async_add_report_listener("doorbell", fired.append)
