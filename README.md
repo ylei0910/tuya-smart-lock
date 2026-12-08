@@ -122,7 +122,8 @@ If your lock device uses the Tuya ticket-based unlock flow, it should work. If i
 
 - **Cloud-only**: Tuya locks do not support local control. Commands go through the Tuya Cloud API. If your internet is down, you can still use the physical keypad/badge/fingerprint on the device itself.
 - **API trial renewal**: IoT Core and Smart Lock Open Service are free but require renewal approximately every 6 months on iot.tuya.com.
-- **Optimistic state**: Command results are shown immediately. After an unlock, the integration verifies the real cloud state once the device's configured auto-lock window has elapsed. There is no periodic polling or real-time push.
+- **Confirmed state**: The lock shows `locking`/`unlocking` until the device reports the result (up to about 20 seconds), and the action raises an error if Tuya refuses it or the lock never confirms. State is polled every 60 seconds, and re-read at once when the Tuya Message Service (enable it in your cloud project) pushes an event for the lock, and the lock becomes unavailable after three failed polls in a row.
+- **Sleeping locks**: Battery locks can go offline to save power. Commands sent while offline fail with Tuya's `not online` message, and the state shown is the last one the lock reported.
 
 ## Troubleshooting
 

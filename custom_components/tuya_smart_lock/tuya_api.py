@@ -1,5 +1,6 @@
 """Tuya Cloud API client for Smart Lock operations."""
 
+import asyncio
 import hashlib
 import hmac
 import json
@@ -12,13 +13,18 @@ from .const import (
     API_REGIONS,
     DOOR_OPERATE_ENDPOINT,
     LOCK_CATEGORIES,
-    LOGS_ENDPOINT,
     REMOTE_UNLOCKS_ENDPOINT,
     STATUS_ENDPOINT,
     TICKET_ENDPOINT,
 )
 
 _LOGGER = logging.getLogger(__name__)
+
+REQUEST_TIMEOUT = aiohttp.ClientTimeout(total=15)
+
+
+class TuyaCommandError(Exception):
+    """A lock/unlock command did not reach the lock."""
 
 
 class TuyaCloudApi:
@@ -58,10 +64,9 @@ class TuyaCloudApi:
             "sign": sign,
             "t": t,
             "sign_method": "HMAC-SHA256",
-            "secret": self._access_secret,
         }
 
-        async with aiohttp.ClientSession() as session:
+        async with aiohttp.ClientSession(timeout=REQUEST_TIMEOUT) as session:
             async with session.get(url, headers=headers) as resp:
                 data = await resp.json()
 
@@ -102,7 +107,7 @@ class TuyaCloudApi:
         body_str = json.dumps(body) if body else ""
         headers = self._sign_request(method, path, body_str)
 
-        async with aiohttp.ClientSession() as session:
+        async with aiohttp.ClientSession(timeout=REQUEST_TIMEOUT) as session:
             if method == "GET":
                 async with session.get(url, headers=headers) as resp:
                     return await resp.json()
@@ -124,16 +129,38 @@ class TuyaCloudApi:
         """Discover lock devices linked to this account."""
         await self._ensure_token()
 
-        # Use the associated-users endpoint which lists all devices linked via the app
-        resp = await self._request("GET", "/v1.0/iot-01/associated-users/devices")
+        # Use the associated-users endpoint which lists all devices linked via the app.
+        # It returns 20 devices per page by default, so on accounts with more devices
+        # the locks can fall outside the first page and never be discovered. Ask for
+        # the largest page and follow last_row_key until the account is exhausted.
+        # Query params have to stay alphabetically sorted or the signature is rejected.
+        all_devices = []
+        last_row_key = None
 
-        if not resp.get("success"):
-            _LOGGER.error("Failed to list devices: %s", resp.get("msg"))
-            return []
+        while True:
+            path = "/v1.0/iot-01/associated-users/devices?"
+            if last_row_key:
+                path += f"last_row_key={last_row_key}&"
+            path += "size=100"
 
-        # Response structure: result.devices (list)
-        result = resp.get("result", {})
-        all_devices = result.get("devices", result) if isinstance(result, dict) else result
+            resp = await self._request("GET", path)
+
+            if not resp.get("success"):
+                _LOGGER.error("Failed to list devices: %s", resp.get("msg"))
+                return []
+
+            # Response structure: result.devices (list)
+            result = resp.get("result", {})
+            if not isinstance(result, dict):
+                all_devices.extend(result)
+                break
+
+            page = result.get("devices") or []
+            all_devices.extend(page)
+            last_row_key = result.get("last_row_key")
+
+            if not result.get("has_more") or not page or not last_row_key:
+                break
 
         devices = []
         for device in all_devices:
@@ -164,61 +191,30 @@ class TuyaCloudApi:
 
         return False
 
-    async def async_get_auto_lock_time(self, device_id: str) -> int | None:
-        """Get the auto-lock delay in seconds from device status."""
-        path = STATUS_ENDPOINT.format(device_id=device_id)
-        resp = await self._request("GET", path)
+    async def async_unlock(self, device_id: str) -> None:
+        """Unlock the door. Raises TuyaCommandError if Tuya refuses."""
+        await self._async_operate(device_id, True)
 
-        if not resp.get("success"):
-            return None
+    async def async_lock(self, device_id: str) -> None:
+        """Lock the door. Raises TuyaCommandError if Tuya refuses."""
+        await self._async_operate(device_id, False)
 
-        for dp in resp.get("result", []):
-            if dp["code"] == "auto_lock_time":
-                return dp["value"]
+    async def _async_operate(self, device_id: str, open_door: bool) -> None:
+        """Run the ticket flow. Success only means Tuya accepted the command."""
+        try:
+            ticket = await self._request("POST", TICKET_ENDPOINT.format(device_id=device_id))
+            if not ticket.get("success"):
+                raise TuyaCommandError(ticket.get("msg") or "Tuya refused to issue a ticket")
 
-        return None
-
-    async def async_unlock(self, device_id: str) -> bool:
-        """Unlock the door via ticket flow."""
-        path = TICKET_ENDPOINT.format(device_id=device_id)
-        ticket_resp = await self._request("POST", path)
-
-        if not ticket_resp.get("success"):
-            _LOGGER.error("Failed to get ticket: %s", ticket_resp.get("msg"))
-            return False
-
-        ticket_id = ticket_resp["result"]["ticket_id"]
-
-        path = DOOR_OPERATE_ENDPOINT.format(device_id=device_id)
-        unlock_resp = await self._request("POST", path, {"ticket_id": ticket_id, "open": True})
-
-        if not unlock_resp.get("success"):
-            _LOGGER.error("Failed to unlock: %s", unlock_resp.get("msg"))
-            return False
-
-        _LOGGER.info("Door %s unlocked successfully", device_id)
-        return True
-
-    async def async_lock(self, device_id: str) -> bool:
-        """Lock the door via ticket flow."""
-        path = TICKET_ENDPOINT.format(device_id=device_id)
-        ticket_resp = await self._request("POST", path)
-
-        if not ticket_resp.get("success"):
-            _LOGGER.error("Failed to get ticket: %s", ticket_resp.get("msg"))
-            return False
-
-        ticket_id = ticket_resp["result"]["ticket_id"]
-
-        path = DOOR_OPERATE_ENDPOINT.format(device_id=device_id)
-        lock_resp = await self._request("POST", path, {"ticket_id": ticket_id, "open": False})
-
-        if not lock_resp.get("success"):
-            _LOGGER.error("Failed to lock: %s", lock_resp.get("msg"))
-            return False
-
-        _LOGGER.info("Door %s locked successfully", device_id)
-        return True
+            result = await self._request(
+                "POST",
+                DOOR_OPERATE_ENDPOINT.format(device_id=device_id),
+                {"ticket_id": ticket["result"]["ticket_id"], "open": open_door},
+            )
+            if not result.get("success"):
+                raise TuyaCommandError(result.get("msg") or "Tuya refused the command")
+        except (aiohttp.ClientError, asyncio.TimeoutError, ConnectionError, KeyError, ValueError) as err:
+            raise TuyaCommandError(f"Could not reach Tuya ({type(err).__name__})") from err
 
     async def async_get_status(self, device_id: str) -> dict[str, object] | None:
         """Fetch all current datapoints for a device as a {code: value} dict.
@@ -236,71 +232,16 @@ class TuyaCloudApi:
 
         return {dp["code"]: dp["value"] for dp in resp.get("result", [])}
 
-    async def async_get_logs(
-        self,
-        device_id: str,
-        start_time_ms: int,
-        end_time_ms: int,
-        log_types: str = "1,2,3,4,5,6,7,8,9,10",
-        size: int = 100,
-    ) -> dict:
-        """Fetch raw device event logs for a time window (diagnostic only).
-
-        Returns the raw Tuya response dict (not normalized) so a one-off
-        diagnostic call can inspect whatever shape comes back - this isn't
-        wired into any entity, just used to check whether a real
-        lock/unlock actually shows up as a logged event (and under which
-        log type/code) independently of whether Pulsar delivered anything
-        for it.
-        """
-        # Tuya's signature must be computed over the query string with its
-        # keys sorted alphabetically - the actual HTTP request is lenient
-        # about order, but the server recomputes the signature assuming
-        # sorted keys, so a path built in call order here fails signing
-        # ("sign invalid") even though it looks like a normal query string.
-        query = {
-            "end_time": end_time_ms,
-            "size": size,
-            "start_time": start_time_ms,
-            "type": log_types,
-        }
-        query_str = "&".join(f"{k}={v}" for k, v in sorted(query.items()))
-        path = LOGS_ENDPOINT.format(device_id=device_id) + "?" + query_str
-        return await self._request("GET", path)
-
-    async def async_get_lock_state(self, device_id: str) -> bool | None:
-        """Get lock state via a fresh fetch. Returns True if unlocked, False if locked, None on error.
-
-        See derive_unlocked_state() for the closed_opened caveat.
-        """
-        dps = await self.async_get_status(device_id)
-        if dps is None:
-            return None
-        return derive_unlocked_state(dps)
-
 
 def derive_unlocked_state(dps: dict[str, object]) -> bool | None:
-    """Given a {code: value} status dict, return True if unlocked, False if locked, None if unknown.
+    """Return True if unlocked, False if locked, None if the lock doesn't say.
 
-    Pulled out as a standalone function (rather than only living inside
-    async_get_lock_state) so both the lock entity's own on-demand fetches
-    and the shared status coordinator's periodic fetches derive lock state
-    identically from the same raw dps, regardless of which one produced
-    the freshest read at any given moment.
-
-    Per Tuya's own device specification for this lock category (checked
-    via /v1.0/iot-03/devices/{id}/specification), this device has no
-    lock_motor_state datapoint. Its closed_opened datapoint's *documented*
-    enum range is only ["closed", "unknown"] - "opened" is not a
-    documented value, even though it's what the device actually reports
-    in practice. Treat this as a best-effort reading, not a
-    guaranteed-fresh, spec-clean lock state: there is no better datapoint
-    available for this device model.
+    For the tested lock, Tuya's specification documents closed_opened as
+    ["closed", "unknown"] while the device also reports "opened". Only the
+    two definite values are trusted: anything else must never read as locked.
     """
-    if "lock_motor_state" in dps:
-        return dps["lock_motor_state"]
+    motor = dps.get("lock_motor_state")
+    if isinstance(motor, bool):
+        return motor
 
-    if "closed_opened" in dps:
-        return dps["closed_opened"] == "opened"
-
-    return None
+    return {"opened": True, "closed": False}.get(dps.get("closed_opened"))

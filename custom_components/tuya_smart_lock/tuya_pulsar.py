@@ -16,11 +16,8 @@ integration's own polling has shown to be unreliable on at least one
 instance - a real socket read is woken by the kernel the instant a
 packet arrives, independent of that.
 
-PHASE 1 (current): log-and-observe only. on_message is called with the
-decrypted event dict; nothing is written to Home Assistant entity state
-yet, so on_message can safely run directly on this background thread.
-A later phase that updates entities will need to hand off to the event
-loop via hass.add_job() instead of calling HA state-writing APIs here.
+on_message is called on this thread with the decrypted event dict, so it must
+only hand off to the event loop (see handle_push_event in __init__.py).
 """
 
 from __future__ import annotations
@@ -231,7 +228,7 @@ class TuyaPulsarClient(threading.Thread):
                 on_close=self._handle_ws_close,
             )
             self._ws_app.run_forever(
-                sslopt={"cert_reqs": ssl.CERT_NONE},
+                sslopt={"cert_reqs": ssl.CERT_REQUIRED},
                 ping_interval=PING_INTERVAL_SECONDS,
                 ping_timeout=PING_TIMEOUT_SECONDS,
             )

@@ -1,209 +1,137 @@
-"""Regression tests for Tuya Smart Lock state verification."""
+"""Tests for lock state and command handling.
 
-import importlib.util
+Requires: pip install homeassistant websocket-client pytest
+"""
+
+import asyncio
 import sys
-import types
+import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock, patch
+
+sys.path.insert(0, str(Path(__file__).parents[1]))
+
+from homeassistant.core import HomeAssistant  # noqa: E402
+from homeassistant.exceptions import HomeAssistantError  # noqa: E402
+
+from custom_components import tuya_smart_lock as integration  # noqa: E402
+from custom_components.tuya_smart_lock import lock as lock_module  # noqa: E402
+from custom_components.tuya_smart_lock.tuya_api import (  # noqa: E402
+    TuyaCloudApi,
+    TuyaCommandError,
+    derive_unlocked_state,
+)
+
+OPENED = {"closed_opened": "opened"}
+CLOSED = {"closed_opened": "closed"}
 
 
-def _install_home_assistant_stubs() -> None:
-    aiohttp = types.ModuleType("aiohttp")
+class DeriveStateTests(unittest.TestCase):
+    def test_only_definite_values_are_trusted(self):
+        self.assertIs(derive_unlocked_state(OPENED), True)
+        self.assertIs(derive_unlocked_state(CLOSED), False)
+        self.assertIsNone(derive_unlocked_state({"closed_opened": "unknown"}))
+        self.assertIsNone(derive_unlocked_state({}))
 
-    class ClientError(Exception):
-        pass
+    def test_motor_state_wins_when_boolean(self):
+        self.assertIs(derive_unlocked_state({"lock_motor_state": True, **CLOSED}), True)
+        self.assertIs(derive_unlocked_state({"lock_motor_state": None, **CLOSED}), False)
 
-    setattr(aiohttp, "ClientError", ClientError)
-    sys.modules["aiohttp"] = aiohttp
 
-    modules = {
-        name: types.ModuleType(name)
-        for name in (
-            "homeassistant",
-            "homeassistant.components",
-            "homeassistant.components.lock",
-            "homeassistant.config_entries",
-            "homeassistant.core",
-            "homeassistant.helpers",
-            "homeassistant.helpers.entity_platform",
-            "homeassistant.helpers.event",
+class ApiCommandTests(unittest.IsolatedAsyncioTestCase):
+    async def test_refusal_carries_tuya_message(self):
+        api = TuyaCloudApi("id", "secret")
+        api._request = AsyncMock(
+            side_effect=[
+                {"success": True, "result": {"ticket_id": "t"}},
+                {"success": False, "msg": "Door lock equipment is not online!"},
+            ]
         )
-    }
+        with self.assertRaisesRegex(TuyaCommandError, "not online"):
+            await api.async_lock("device")
 
-    class LockEntity:
-        def async_write_ha_state(self):
-            self.state_writes = getattr(self, "state_writes", 0) + 1
-
-        async def async_will_remove_from_hass(self):
-            self.base_remove_called = True
-
-    def async_call_later(hass, delay, callback):
-        scheduled = {"delay": delay, "callback": callback, "cancelled": False}
-        hass.scheduled.append(scheduled)
-
-        def cancel():
-            scheduled["cancelled"] = True
-
-        return cancel
-
-    setattr(modules["homeassistant.components.lock"], "LockEntity", LockEntity)
-    setattr(modules["homeassistant.config_entries"], "ConfigEntry", object)
-    setattr(modules["homeassistant.core"], "HomeAssistant", object)
-    setattr(modules["homeassistant.helpers.entity_platform"], "AddEntitiesCallback", object)
-    setattr(modules["homeassistant.helpers.event"], "async_call_later", async_call_later)
-    sys.modules.update(modules)
+    async def test_transport_error_is_a_command_error(self):
+        api = TuyaCloudApi("id", "secret")
+        api._request = AsyncMock(side_effect=TimeoutError())
+        with self.assertRaises(TuyaCommandError):
+            await api.async_unlock("device")
 
 
-def _load_lock_module():
-    package_name = "custom_components.tuya_smart_lock"
-    root = Path(__file__).parents[1] / "custom_components" / "tuya_smart_lock"
-    package = types.ModuleType(package_name)
-    package.__path__ = [str(root)]
-    sys.modules[package_name] = package
-
-    for name in ("const", "lock"):
-        spec = importlib.util.spec_from_file_location(f"{package_name}.{name}", root / f"{name}.py")
-        assert spec is not None and spec.loader is not None
-        module = importlib.util.module_from_spec(spec)
-        sys.modules[spec.name] = module
-        spec.loader.exec_module(module)
-    return sys.modules[f"{package_name}.lock"]
-
-
-_install_home_assistant_stubs()
-lock_module = _load_lock_module()
-
-
-class FakeApi:
-    def __init__(self, state):
-        self.state = state
-        self.state_calls = 0
-
-    async def async_unlock(self, _device_id):
-        return True
-
-    async def async_lock(self, _device_id):
-        return True
-
-    async def async_get_auto_lock_time(self, _device_id):
-        return 3
-
-    async def async_get_lock_state(self, _device_id):
-        self.state_calls += 1
-        if isinstance(self.state, Exception):
-            raise self.state
-        return self.state
-
-
-class FakeHass:
-    def __init__(self):
-        self.scheduled = []
-
-
-class TuyaSmartLockVerificationTests(unittest.IsolatedAsyncioTestCase):
-    async def test_setup_requests_initial_cloud_refresh_before_add(self):
-        api = FakeApi(False)
-        entry = types.SimpleNamespace(entry_id="entry")
-        hass = types.SimpleNamespace(
-            data={
-                lock_module.DOMAIN: {
-                    "entry": {
-                        "api": api,
-                        "entry_data": {
-                            lock_module.CONF_DEVICE_ID: "device",
-                            lock_module.CONF_DEVICE_NAME: "Portillon",
-                        },
-                    }
-                }
-            }
+class LockEntityTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.config_dir = tempfile.TemporaryDirectory()
+        self.hass = HomeAssistant(self.config_dir.name)
+        self.api = MagicMock()
+        self.api.async_get_status = AsyncMock(return_value=OPENED)
+        self.api.async_lock = AsyncMock()
+        self.api.async_unlock = AsyncMock()
+        self.coordinator = integration.TuyaSmartLockStatusCoordinator(self.hass, self.api, "device")
+        await self.coordinator.async_refresh()
+        self.lock = lock_module.TuyaSmartLock(self.api, self.coordinator, "device", "Door")
+        self.lock.hass = self.hass
+        self.seen = []
+        self.lock.async_write_ha_state = lambda: self.seen.append(
+            (self.lock.is_locking, self.lock.is_unlocking, self.lock.is_locked)
         )
-        added = []
+        patcher = patch.object(lock_module, "CONFIRM_DELAYS", (0, 0, 0))
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
-        def add_entities(entities, update_before_add=False):
-            added.append((entities, update_before_add))
+    async def asyncTearDown(self):
+        await self.hass.async_stop(force=True)
+        self.config_dir.cleanup()
 
-        await lock_module.async_setup_entry(hass, entry, add_entities)
+    async def test_stays_locking_until_lock_reports_closed(self):
+        self.api.async_get_status.side_effect = [OPENED, CLOSED]
+        await self.lock.async_lock()
+        self.assertEqual(self.seen[0], (True, False, False))
+        self.assertEqual(self.seen[-1], (False, False, True))
 
-        self.assertEqual(len(added), 1)
-        self.assertTrue(added[0][1])
+    async def test_unlock_confirmed(self):
+        self.coordinator.data = CLOSED
+        await self.lock.async_unlock()
+        self.assertIs(self.lock.is_locked, False)
 
-    def make_lock(self, state):
-        entity = lock_module.TuyaSmartLock(FakeApi(state), "device", "Portillon", 3)
-        entity.hass = FakeHass()
-        return entity
+    async def test_refused_command_raises_and_keeps_state(self):
+        self.api.async_lock.side_effect = TuyaCommandError("Door lock equipment is not online!")
+        with self.assertRaisesRegex(HomeAssistantError, "not online"):
+            await self.lock.async_lock()
+        self.assertEqual(self.seen[-1], (False, False, False))
 
-    async def test_initial_state_is_unavailable_until_cloud_refresh(self):
-        entity = self.make_lock(False)
+    async def test_unconfirmed_command_raises(self):
+        with self.assertRaisesRegex(HomeAssistantError, "did not confirm"):
+            await self.lock.async_lock()
+        self.assertEqual(self.seen[-1], (False, False, False))
 
-        self.assertFalse(entity._attr_available)
-        self.assertIsNone(entity._attr_is_locked)
+    async def test_unavailable_after_three_failed_polls_then_recovers(self):
+        notified = []
+        remove = self.coordinator.async_add_listener(lambda: notified.append(self.lock.available))
+        self.api.async_get_status.return_value = None
+        for expected in (True, True, False):
+            await self.coordinator.async_refresh()
+            self.assertIs(self.lock.available, expected)
+        await asyncio.sleep(0)
+        self.assertIs(notified[-1], False)
+        self.api.async_get_status.return_value = CLOSED
+        await self.coordinator.async_refresh()
+        self.assertTrue(self.lock.available)
+        remove()
 
-    async def test_cloud_refresh_makes_entity_available_with_real_state(self):
-        entity = self.make_lock(False)
+    async def test_push_event_from_another_thread_refreshes_status(self):
+        self.api.async_get_status.return_value = CLOSED
+        await asyncio.to_thread(self.coordinator.handle_push_event, {"devId": "device"})
+        await asyncio.sleep(0)
+        await self.hass.async_block_till_done()
+        self.assertIs(self.lock.is_locked, True)
+        await self.coordinator.async_shutdown()
 
-        await entity.async_update()
-
-        self.assertTrue(entity._attr_available)
-        self.assertTrue(entity._attr_is_locked)
-
-    async def test_verification_uses_real_locked_state(self):
-        entity = self.make_lock(False)
-        entity._attr_is_locked = False
-        await entity._async_verify_after_auto_lock(None)
-        self.assertTrue(entity._attr_is_locked)
-        self.assertEqual(entity._api.state_calls, 1)
-
-    async def test_verification_preserves_state_when_cloud_read_fails(self):
-        entity = self.make_lock(None)
-        entity._attr_is_locked = False
-        await entity._async_verify_after_auto_lock(None)
-        self.assertFalse(entity._attr_is_locked)
-        self.assertEqual(entity._api.state_calls, 1)
-
-    async def test_verification_preserves_state_when_cloud_read_raises(self):
-        entity = self.make_lock(ConnectionError("offline"))
-        entity._attr_is_locked = False
-        await entity._async_verify_after_auto_lock(None)
-        self.assertFalse(entity._attr_is_locked)
-        self.assertEqual(entity._api.state_calls, 1)
-
-    async def test_lock_success_waits_for_real_state_verification(self):
-        entity = self.make_lock(False)
-        entity._attr_available = True
-        entity._attr_is_locked = False
-
-        await entity.async_lock()
-
-        self.assertFalse(entity._attr_available)
-        self.assertFalse(entity._attr_is_locked)
-        self.assertEqual(len(entity.hass.scheduled), 1)
-        self.assertEqual(entity.hass.scheduled[0]["delay"], 5)
-
-    async def test_unlock_schedules_one_shot_verification_without_polling(self):
-        entity = self.make_lock(False)
-        await entity.async_unlock()
-        self.assertFalse(entity._attr_should_poll)
-        self.assertEqual(len(entity.hass.scheduled), 1)
-        scheduled = entity.hass.scheduled[0]
-        self.assertEqual(scheduled["delay"], 4)
-        self.assertEqual(scheduled["callback"], entity._async_verify_after_auto_lock)
-
-    async def test_repeated_unlock_replaces_pending_verification(self):
-        entity = self.make_lock(False)
-        await entity.async_unlock()
-        first = entity.hass.scheduled[0]
-        await entity.async_unlock()
-        self.assertTrue(first["cancelled"])
-        self.assertEqual(len(entity.hass.scheduled), 2)
-        self.assertFalse(entity.hass.scheduled[1]["cancelled"])
-
-    async def test_entity_removal_cancels_pending_verification(self):
-        entity = self.make_lock(False)
-        await entity.async_unlock()
-        scheduled = entity.hass.scheduled[0]
-        await entity.async_will_remove_from_hass()
-        self.assertTrue(scheduled["cancelled"])
-        self.assertTrue(entity.base_remove_called)
+    async def test_push_event_for_another_device_is_ignored(self):
+        reads = self.api.async_get_status.await_count
+        await asyncio.to_thread(self.coordinator.handle_push_event, {"bizData": {"devId": "other"}})
+        await asyncio.sleep(0)
+        await self.hass.async_block_till_done()
+        self.assertEqual(self.api.async_get_status.await_count, reads)
 
 
 if __name__ == "__main__":
