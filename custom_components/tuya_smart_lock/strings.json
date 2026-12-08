@@ -27,5 +27,20 @@
       "already_configured": "This device is already configured.",
       "no_devices_found": "No lock devices found. Make sure your Smart Life / Tuya app account is linked to your IoT project and your device is a supported lock category."
     }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Who unlocks",
+        "description": "One `number = name` per line, for example `1 = Alex`. The number is the `finger_id` or `password_id` on the unlock event. Unlisted numbers show as `unknown`.",
+        "data": {
+          "fingerprint_users": "Fingerprints",
+          "password_users": "Passwords"
+        }
+      }
+    },
+    "error": {
+      "invalid_users": "Use one \"number = name\" per line, each number once."
+    }
   }
 }

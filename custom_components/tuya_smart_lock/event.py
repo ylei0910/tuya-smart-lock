@@ -15,7 +15,14 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from .const import CONF_DEVICE_ID, CONF_DEVICE_NAME, DOMAIN
+from .const import (
+    CONF_DEVICE_ID,
+    CONF_DEVICE_NAME,
+    CONF_FINGERPRINT_USERS,
+    CONF_PASSWORD_USERS,
+    DOMAIN,
+)
+from .users import UNKNOWN_USER, parse_users
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -27,6 +34,8 @@ class LockEventDescription(EventEntityDescription):
     # Attribute that carries the reported value; None for plain true/false codes,
     # which only fire when true.
     value_attribute: str | None = None
+    # Option holding the names for the reported ID numbers.
+    users_option: str | None = None
 
 
 DESCRIPTIONS: tuple[LockEventDescription, ...] = (
@@ -36,6 +45,7 @@ DESCRIPTIONS: tuple[LockEventDescription, ...] = (
         code="unlock_fingerprint",
         event_type="fingerprint",
         value_attribute="finger_id",
+        users_option=CONF_FINGERPRINT_USERS,
     ),
     LockEventDescription(
         key="password_unlock",
@@ -43,6 +53,7 @@ DESCRIPTIONS: tuple[LockEventDescription, ...] = (
         code="unlock_password",
         event_type="password",
         value_attribute="password_id",
+        users_option=CONF_PASSWORD_USERS,
     ),
     # The tested lock reports 0 here whichever temporary password was used, as
     # far as observed, so the value is not offered as an identifier.
@@ -89,6 +100,7 @@ async def async_setup_entry(
             entry_data[CONF_DEVICE_ID],
             entry_data[CONF_DEVICE_NAME],
             description,
+            entry,
         )
         for description in DESCRIPTIONS
     )
@@ -103,8 +115,9 @@ class TuyaSmartLockEvent(EventEntity):
 
     _attr_has_entity_name = True
 
-    def __init__(self, coordinator, device_id: str, device_name: str, description) -> None:
+    def __init__(self, coordinator, device_id: str, device_name: str, description, entry) -> None:
         self.entity_description = description
+        self._entry = entry
         self._coordinator = coordinator
         self._device_id = device_id
         self._device_name = device_name
@@ -136,5 +149,9 @@ class TuyaSmartLockEvent(EventEntity):
                 return
             self._trigger_event(description.event_type)
         else:
-            self._trigger_event(description.event_type, {description.value_attribute: value})
+            attributes = {description.value_attribute: value}
+            if description.users_option is not None:
+                users = parse_users(self._entry.options.get(description.users_option))
+                attributes["user"] = users.get(value, UNKNOWN_USER)
+            self._trigger_event(description.event_type, attributes)
         self.async_write_ha_state()

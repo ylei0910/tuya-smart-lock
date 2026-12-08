@@ -7,6 +7,7 @@ import asyncio
 import sys
 import tempfile
 import time
+import types
 import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -19,6 +20,7 @@ from homeassistant.exceptions import HomeAssistantError  # noqa: E402
 from custom_components import tuya_smart_lock as integration  # noqa: E402
 from custom_components.tuya_smart_lock import lock as lock_module  # noqa: E402
 from custom_components.tuya_smart_lock import event as event_module  # noqa: E402
+from custom_components.tuya_smart_lock import config_flow  # noqa: E402
 from custom_components.tuya_smart_lock import tuya_pulsar  # noqa: E402
 from custom_components.tuya_smart_lock.tuya_api import (  # noqa: E402
     TuyaCloudApi,
@@ -69,6 +71,7 @@ class LockEntityTests(unittest.IsolatedAsyncioTestCase):
         self.api.async_get_status = AsyncMock(return_value=OPENED)
         self.api.async_lock = AsyncMock()
         self.api.async_unlock = AsyncMock()
+        self.options = {}
         self.coordinator = integration.TuyaSmartLockStatusCoordinator(self.hass, self.api, "device")
         await self.coordinator.async_refresh()
         self.lock = lock_module.TuyaSmartLock(self.api, self.coordinator, "device", "Door")
@@ -162,7 +165,10 @@ class LockEntityTests(unittest.IsolatedAsyncioTestCase):
 
     async def _event_entity(self, key):
         [description] = [d for d in event_module.DESCRIPTIONS if d.key == key]
-        entity = event_module.TuyaSmartLockEvent(self.coordinator, "device", "Door", description)
+        entry = types.SimpleNamespace(options=self.options)
+        entity = event_module.TuyaSmartLockEvent(
+            self.coordinator, "device", "Door", description, entry
+        )
         entity.async_write_ha_state = lambda: None
         entity.hass = self.hass
         await entity.async_added_to_hass()
@@ -191,6 +197,27 @@ class LockEntityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(temporary.state_attributes["event_type"], "temporary_password")
         await self._push(self._report("unlock_password", 2))
         self.assertEqual(password.state_attributes["password_id"], 2)
+
+    async def test_unlock_events_name_the_user_from_the_options(self):
+        finger = await self._event_entity("fingerprint_unlock")
+        self.options["fingerprint_users"] = "1 = Alex\n12\uff1d\u80c1\u8feb"
+        await self._push(self._report("unlock_fingerprint", 1, -3000))
+        self.assertEqual(finger.state_attributes["user"], "Alex")
+        await self._push(self._report("unlock_fingerprint", 12, -2000))
+        self.assertEqual(finger.state_attributes["user"], "\u80c1\u8feb")
+        await self._push(self._report("unlock_fingerprint", 7))
+        self.assertEqual(finger.state_attributes["user"], "unknown")
+
+    async def test_options_form_rejects_bad_lines_and_saves_good_ones(self):
+        entry = types.SimpleNamespace(options={})
+        flow = config_flow.TuyaSmartLockConfigFlow.async_get_options_flow(entry)
+        flow.hass = MagicMock()
+        flow.hass.config_entries.async_get_known_entry.return_value = entry
+        flow.handler = "entry"
+        result = await flow.async_step_init({"fingerprint_users": "Alex", "password_users": ""})
+        self.assertEqual(result["errors"], {"fingerprint_users": "invalid_users"})
+        result = await flow.async_step_init({"password_users": "2 = Alex"})
+        self.assertEqual(result["data"], {"fingerprint_users": "", "password_users": "2 = Alex"})
 
     async def test_every_doorbell_press_fires_again(self):
         fired = []

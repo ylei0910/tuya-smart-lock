@@ -5,9 +5,21 @@ import logging
 import voluptuous as vol
 
 from homeassistant import config_entries
+from homeassistant.core import callback
+from homeassistant.helpers.selector import TextSelector, TextSelectorConfig
 
-from .const import CONF_ACCESS_ID, CONF_ACCESS_SECRET, CONF_API_REGION, CONF_DEVICE_ID, CONF_DEVICE_NAME, DOMAIN
+from .const import (
+    CONF_ACCESS_ID,
+    CONF_ACCESS_SECRET,
+    CONF_API_REGION,
+    CONF_DEVICE_ID,
+    CONF_DEVICE_NAME,
+    CONF_FINGERPRINT_USERS,
+    CONF_PASSWORD_USERS,
+    DOMAIN,
+)
 from .tuya_api import TuyaCloudApi
+from .users import parse_users
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -23,6 +35,11 @@ class TuyaSmartLockConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     """Handle a config flow for Tuya Smart Lock."""
 
     VERSION = 1
+
+    @staticmethod
+    @callback
+    def async_get_options_flow(config_entry):
+        return TuyaSmartLockOptionsFlow()
 
     def __init__(self) -> None:
         self._api: TuyaCloudApi | None = None
@@ -113,5 +130,39 @@ class TuyaSmartLockConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     vol.Required(CONF_DEVICE_ID): vol.In(device_options),
                 }
             ),
+            errors=errors,
+        )
+
+
+class TuyaSmartLockOptionsFlow(config_entries.OptionsFlow):
+    """Name the fingerprints and passwords. Applies from the next unlock."""
+
+    async def async_step_init(self, user_input: dict | None = None):
+        errors = {}
+        values = dict(self.config_entry.options)
+
+        if user_input is not None:
+            values = {
+                key: user_input.get(key, "")
+                for key in (CONF_FINGERPRINT_USERS, CONF_PASSWORD_USERS)
+            }
+            for key, text in values.items():
+                try:
+                    parse_users(text)
+                except ValueError:
+                    errors[key] = "invalid_users"
+            if not errors:
+                return self.async_create_entry(title="", data=values)
+
+        box = TextSelector(TextSelectorConfig(multiline=True))
+        schema = vol.Schema(
+            {
+                vol.Optional(CONF_FINGERPRINT_USERS): box,
+                vol.Optional(CONF_PASSWORD_USERS): box,
+            }
+        )
+        return self.async_show_form(
+            step_id="init",
+            data_schema=self.add_suggested_values_to_schema(schema, values),
             errors=errors,
         )

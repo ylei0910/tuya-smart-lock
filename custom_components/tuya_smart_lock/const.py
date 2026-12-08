@@ -7,6 +7,9 @@ CONF_ACCESS_SECRET = "access_secret"
 CONF_DEVICE_ID = "device_id"
 CONF_DEVICE_NAME = "device_name"
 CONF_API_REGION = "api_region"
+# Options: "number = name" lines that put a person's name on unlock events.
+CONF_FINGERPRINT_USERS = "fingerprint_users"
+CONF_PASSWORD_USERS = "password_users"
 
 API_REGIONS = {
     "eu": "openapi.tuyaeu.com",
