@@ -28,6 +28,7 @@ import json
 import logging
 import ssl
 import threading
+import time
 from typing import Callable
 
 import websocket
@@ -43,7 +44,11 @@ TOPIC_PROD = "event"
 CONNECT_TIMEOUT_SECONDS = 5
 PING_INTERVAL_SECONDS = 30
 PING_TIMEOUT_SECONDS = 5
-RECONNECT_DELAY_SECONDS = 5
+# Reconnect delay doubles from the first value up to the second. A connection
+# that stayed up this long counts as healthy and starts the sequence over.
+RECONNECT_MIN_SECONDS = 5
+RECONNECT_MAX_SECONDS = 300
+STABLE_CONNECTION_SECONDS = 60
 
 
 def pulsar_ws_host(region: str) -> str:
@@ -75,6 +80,9 @@ class TuyaPulsarClient(threading.Thread):
         self._on_message = on_message
         self._stop_event = threading.Event()
         self._ws_app = None
+        self._connected_at: float | None = None
+        self._last_error = None
+        self._warned = False
 
     def _topic_url(self) -> str:
         return (
@@ -168,19 +176,17 @@ class TuyaPulsarClient(threading.Thread):
             _LOGGER.exception("Failed to ack Pulsar message %s", message_id)
 
     def _handle_ws_open(self, ws_app) -> None:
-        # WARNING, not debug: this is the only positive "it's actually
-        # working" signal this client ever produces on its own, and a
-        # prior version's total silence while quietly dead (see
-        # _run_once's docstring) made a real failure indistinguishable
-        # from a healthy connection for hours. Rare enough (once per
-        # connect, not per-message) that this isn't log spam.
-        _LOGGER.warning("Pulsar websocket connected")
+        self._connected_at = time.monotonic()
+        # Visible only when it ends an outage that was warned about.
+        log = _LOGGER.warning if self._warned else _LOGGER.info
+        log("Pulsar websocket connected")
 
     def _handle_ws_error(self, ws_app, error) -> None:
-        _LOGGER.warning("Pulsar websocket error: %s", error)
+        self._last_error = error
+        _LOGGER.debug("Pulsar websocket error: %s", error)
 
     def _handle_ws_close(self, ws_app, close_status_code, close_msg) -> None:
-        _LOGGER.warning(
+        _LOGGER.debug(
             "Pulsar websocket closed (code=%s, msg=%s)", close_status_code, close_msg
         )
 
@@ -206,10 +212,29 @@ class TuyaPulsarClient(threading.Thread):
             "password": self._gen_password(),
         }
         websocket.setdefaulttimeout(CONNECT_TIMEOUT_SECONDS)
+        delay = RECONNECT_MIN_SECONDS
         while not self._stop_event.is_set():
+            self._connected_at = None
+            self._last_error = None
             self._run_once(header)
-            if not self._stop_event.is_set():
-                self._stop_event.wait(RECONNECT_DELAY_SECONDS)
+            if self._stop_event.is_set():
+                break
+            if (
+                self._connected_at is not None
+                and time.monotonic() - self._connected_at >= STABLE_CONNECTION_SECONDS
+            ):
+                delay = RECONNECT_MIN_SECONDS
+                self._warned = False
+            # One warning per outage; the retries after it stay at debug.
+            log = _LOGGER.debug if self._warned else _LOGGER.warning
+            log(
+                "Pulsar connection lost (%s). Lock state falls back to polling; "
+                "retrying in the background",
+                self._last_error or "closed by server",
+            )
+            self._warned = True
+            self._stop_event.wait(delay)
+            delay = min(delay * 2, RECONNECT_MAX_SECONDS)
 
     def _run_once(self, header: dict) -> None:
         """One connect-and-run_forever attempt. Never lets an exception escape.
@@ -232,8 +257,9 @@ class TuyaPulsarClient(threading.Thread):
                 ping_interval=PING_INTERVAL_SECONDS,
                 ping_timeout=PING_TIMEOUT_SECONDS,
             )
-        except Exception:
-            _LOGGER.exception("Pulsar websocket connection attempt failed")
+        except Exception as err:
+            self._last_error = err
+            _LOGGER.debug("Pulsar websocket connection attempt failed", exc_info=True)
 
     def stop(self) -> None:
         self._stop_event.set()

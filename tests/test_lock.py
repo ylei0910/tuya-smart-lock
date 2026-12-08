@@ -6,6 +6,7 @@ Requires: pip install homeassistant websocket-client pytest
 import asyncio
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -17,6 +18,8 @@ from homeassistant.exceptions import HomeAssistantError  # noqa: E402
 
 from custom_components import tuya_smart_lock as integration  # noqa: E402
 from custom_components.tuya_smart_lock import lock as lock_module  # noqa: E402
+from custom_components.tuya_smart_lock import event as event_module  # noqa: E402
+from custom_components.tuya_smart_lock import tuya_pulsar  # noqa: E402
 from custom_components.tuya_smart_lock.tuya_api import (  # noqa: E402
     TuyaCloudApi,
     TuyaCommandError,
@@ -132,6 +135,65 @@ class LockEntityTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0)
         await self.hass.async_block_till_done()
         self.assertEqual(self.api.async_get_status.await_count, reads)
+
+    def _fingerprint(self, age=0, device="device", reported_ms=None):
+        reported_ms = reported_ms or int((time.time() - age) * 1000)
+        return {
+            "bizCode": "devicePropertyMessage",
+            "bizData": {
+                "devId": device,
+                "properties": [{"code": "unlock_fingerprint", "time": reported_ms, "value": 1}],
+            },
+        }
+
+    async def _push(self, *events):
+        for event in events:
+            await asyncio.to_thread(self.coordinator.handle_push_event, event)
+        await asyncio.sleep(0)
+        await self.hass.async_block_till_done()
+        await self.coordinator.async_shutdown()
+
+    async def test_fingerprint_event_fires_once_per_fresh_report(self):
+        fired = []
+        self.coordinator.async_add_fingerprint_listener(fired.append)
+        event = self._fingerprint()
+        await self._push(event, event)
+        self.assertEqual(fired, [1])
+
+    async def test_event_entity_reports_the_finger(self):
+        entity = event_module.TuyaSmartLockUnlockEvent(self.coordinator, "device", "Door")
+        entity.async_write_ha_state = lambda: None
+        entity.hass = self.hass
+        await entity.async_added_to_hass()
+        await self._push(self._fingerprint())
+        self.assertEqual(entity.state_attributes["event_type"], "fingerprint")
+        self.assertEqual(entity.state_attributes["finger_id"], 1)
+
+    async def test_old_or_foreign_fingerprint_reports_never_fire(self):
+        fired = []
+        self.coordinator.async_add_fingerprint_listener(fired.append)
+        no_device = self._fingerprint()
+        del no_device["bizData"]["devId"]
+        await self._push(self._fingerprint(age=120), self._fingerprint(device="other"), no_device)
+        self.assertEqual(fired, [])
+
+
+class PulsarReconnectTests(unittest.TestCase):
+    def test_backs_off_and_warns_once_per_outage(self):
+        client = tuya_pulsar.TuyaPulsarClient("id", "s" * 32, "eu", lambda event: None)
+        waits = []
+
+        def wait(delay):
+            waits.append(delay)
+            if len(waits) == 9:
+                client._stop_event.set()
+
+        client._stop_event.wait = wait
+        client._run_once = lambda header: None
+        with self.assertLogs(tuya_pulsar._LOGGER, "WARNING") as logs:
+            client._run_loop()
+        self.assertEqual(waits, [5, 10, 20, 40, 80, 160, 300, 300, 300])
+        self.assertEqual(len(logs.records), 1)
 
 
 if __name__ == "__main__":
